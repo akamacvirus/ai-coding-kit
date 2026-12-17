@@ -1,0 +1,147 @@
+name: CI
+
+# Prüft, ob der Code *funktioniert*: Lint, Typecheck und Unit-Tests. Der Build
+# wird bewusst NICHT geprüft, Vercel baut ohnehin jeden PR und jeden Push auf
+# main; das hier zu wiederholen wäre doppelte Laufzeit ohne zusätzliche Aussage.
+#
+# E2E (`npm run test:e2e`) läuft hier ebenfalls nicht: Die Suite braucht einen
+# lokalen Supabase-Stack, geseedete Konten und einen Server und läuft je nach
+# Projekt viele Minuten. Das ist ein eigenes Vorhaben, siehe playwright.config.ts
+# und docs/qa/e2e-testsuite-backlog.md.
+#
+# Lint, Typecheck und Unit-Tests dürfen weder Secrets noch Datenbank brauchen;
+# sie müssen in einem Checkout ohne jede .env-Datei grün sein.
+#
+# Die CI läuft nur VOR dem Merge, nicht bei jedem Push auf jeden Zweig, um
+# Actions-Minuten zu sparen. Drei Auslöser:
+#   - Push auf `release/naechster-deploy`: Über diesen Sammelzweig geht jeder
+#     Deploy nach main, sein letzter Commit ist der, der gemergt wird.
+#   - Push auf `main`: prüft den Merge-Commit selbst (Nachkontrolle in /deploy).
+#   - Von Hand (`gh workflow run CI --ref <zweig>`): für einen Feature-Zweig,
+#     der ausnahmsweise direkt nach main geht. Der Lauf hängt am Commit-SHA,
+#     `gh run list --commit <sha>` findet ihn wie einen Push-Lauf.
+# `pull_request` ist bewusst nicht eingetragen, sonst liefe bei einem PR vom
+# Sammelzweig alles doppelt. Tags lösen nichts aus, weil nur Zweige gelistet
+# sind (der Deploy-Tag zeigt auf denselben Commit wie der Push auf main).
+
+on:
+  push:
+    branches: [main, release/naechster-deploy]
+  workflow_dispatch:
+
+# Ein neuer Push auf denselben Branch bricht den vorherigen Lauf ab.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Vorab-Job, der die teuren Jobs überspringt, wenn genau dieser Code schon einmal grün geprüft
+  # wurde und sich seitdem nur Doku geändert hat. Typisch: der Merge-Commit auf
+  # main (gleicher Stand wie der geprüfte Sammelzweig) und der Deploy-Commit
+  # danach. Der Lauf endet dann grün mit übersprungenen Jobs. Im Zweifel (von
+  # Hand gestartet, Abfrage gescheitert, Code geändert) läuft alles voll.
+  # Regeln und Selbsttest: scripts/ci-schon-geprueft.sh,
+  # scripts/test-ci-schon-geprueft.sh.
+  schon-geprueft:
+    name: Schon geprüft?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      skip: ${{ steps.pruefen.outputs.skip }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Weist Videos, Aufnahme-Ordner und Dateien über 5 MB ab. Läuft im
+      # Vorab-Job, damit die Prüfung nie übersprungen wird. Lokal dieselbe
+      # Prüfung als Git-Hook: scripts/git-hooks/pre-commit
+      - name: Keine Videos oder großen Dateien im Repo
+        run: sh scripts/check-grosse-dateien.sh --alle
+
+      - name: Mit geprüften Ständen vergleichen
+        id: pruefen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_DATEI: ci.yml
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "push" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Von Hand gestartet: voller Lauf." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          geprueft=$(for zweig in main release/naechster-deploy; do
+            gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_DATEI/runs" \
+              -f branch="$zweig" -f status=success -F per_page=20 \
+              -q '.workflow_runs[].head_sha' || true
+          done)
+          ergebnis=$(bash scripts/ci-schon-geprueft.sh "$GITHUB_SHA" $geprueft)
+          echo "$ergebnis" >> "$GITHUB_OUTPUT"
+          basis=$(echo "$ergebnis" | sed -n 's/^basis=//p')
+          if [ -n "$basis" ]; then
+            echo "Schon geprüft: gegenüber $basis nur Doku geändert, Jobs übersprungen." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Neuer Code: voller Lauf." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Drei parallele Stränge für die Unit-Tests plus Lint und Typecheck als
+  # eigener Job, damit große Testsuiten im Zeitlimit bleiben. Der Lauf als Ganzes ist erst grün, wenn alle Jobs grün sind;
+  # `gh run watch` auf den Lauf zum Commit wartet auf alle.
+  lint:
+    name: Lint und Typecheck
+    needs: schon-geprueft
+    if: needs.schon-geprueft.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node einrichten
+        uses: actions/setup-node@v4
+        with:
+          # 24 = LTS, wie auf Vercel. Legt das Projekt eine .nvmrc an, ist
+          # das der richtige Ort für die Version, nicht dieser Workflow.
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Abhängigkeiten installieren
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+  unit:
+    name: Unit-Tests (${{ matrix.shard }}/3)
+    needs: schon-geprueft
+    if: needs.schon-geprueft.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      # Ein roter Strang bricht die anderen nicht ab, damit ein Lauf alle
+      # Fehler zeigt.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node einrichten
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Abhängigkeiten installieren
+        run: npm ci
+
+      - name: Unit-Tests
+        run: npm test -- --shard=${{ matrix.shard }}/3

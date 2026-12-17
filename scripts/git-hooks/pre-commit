@@ -1,0 +1,28 @@
+#!/bin/sh
+# Sperre gegen Videos und große Dateien im Repo.
+#
+# Anlass: Ein unbedachtes `git add -A` bringt sonst schnell Aufnahmen im
+# Gigabyte-Bereich ins Repo und bis nach main. Diese Sperre greift auf
+# JEDEM Zweig, weil sie in .git/hooks liegt und nicht am Zweig hängt.
+# Einrichten: `npm run hooks:install` (läuft auch bei jedem `npm install`).
+# Dieselbe Prüfung läuft in der CI: scripts/check-grosse-dateien.sh
+#
+# Bewusste Ausnahme im Einzelfall: Datei in scripts/grosse-dateien-erlaubt.txt
+# eintragen (ein Pfad je Zeile) und mit einchecken. Nie --no-verify.
+root=$(git rev-parse --show-toplevel)
+pruefung="$root/scripts/check-grosse-dateien.sh"
+if [ -f "$pruefung" ]; then
+  exec sh "$pruefung" --staged
+fi
+# Zweig ohne das Prüfskript (älter als die Sperre): eingebaute Kurzfassung.
+git diff --cached --name-only --diff-filter=AM -z | tr '\0' '\n' | grep -v '/fixtures/' |
+  grep -iE '(^|/)demo-recordings/|\.(mp4|mov|m4v|webm|mkv|avi)$' >/tmp/grosse-dateien-sperre.$$ 2>/dev/null
+if [ -s /tmp/grosse-dateien-sperre.$$ ]; then
+  echo "Commit abgewiesen: Videos und Aufnahmen gehören nicht ins Repo." >&2
+  head -5 /tmp/grosse-dateien-sperre.$$ >&2
+  echo "Zurücknehmen mit: git restore --staged <pfad>" >&2
+  rm -f /tmp/grosse-dateien-sperre.$$
+  exit 1
+fi
+rm -f /tmp/grosse-dateien-sperre.$$
+exit 0
